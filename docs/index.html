@@ -1407,6 +1407,147 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
 
 </script>
 <script>
+/*
+ * Sincronização entre aparelhos (telemóvel ↔ PC) através do servidor da Cloudflare.
+ * - Cada alteração fica com a hora (at); o que se apaga deixa uma "lápide" (deleted),
+ *   para não reaparecer quando se juntam os dados dos dois aparelhos.
+ * - Junção: atividades e registos somam-se (ganha o mais recente); o plano fica o
+ *   mais recente (um plano novo substitui o antigo, com os seus registos).
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.RunSync = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  const blank = () => ({ plan: null, log: {}, history: [], closed: {}, activities: [], deleted: { log: {}, act: {} }, planAt: 0 });
+  const stamp = (x) => (x && x.at) || 0;
+
+  /** Junta o estado do servidor (a) com o local (b). Não altera os originais. */
+  function merge(a, b) {
+    a = Object.assign(blank(), a || {}); b = Object.assign(blank(), b || {});
+    const out = blank();
+    out.deleted = {
+      log: Object.assign({}, a.deleted && a.deleted.log), act: Object.assign({}, a.deleted && a.deleted.act)
+    };
+    for (const k of ['log', 'act']) Object.entries((b.deleted || {})[k] || {}).forEach(([id, t]) => { out.deleted[k][id] = Math.max(out.deleted[k][id] || 0, t); });
+
+    // Plano: o mesmo plano (mesma data de criação) → a versão alterada mais tarde; planos diferentes → o mais recente.
+    const ca = a.plan ? a.plan.createdAt : '', cb = b.plan ? b.plan.createdAt : '';
+    const samePlan = ca && ca === cb;
+    let win = a;
+    if (!a.plan) win = b;
+    else if (b.plan && (samePlan ? (b.planAt || 0) > (a.planAt || 0) : cb > ca)) win = b;
+    out.plan = win.plan; out.planAt = win.planAt || 0; out.history = win.history || [];
+
+    if (samePlan) {
+      const keys = new Set(Object.keys(a.log).concat(Object.keys(b.log)));
+      keys.forEach((k) => {
+        const x = a.log[k], y = b.log[k];
+        const pick = !x ? y : !y ? x : stamp(y) > stamp(x) ? y : x;
+        if (pick && !(out.deleted.log[k] >= stamp(pick))) out.log[k] = pick;
+      });
+      out.closed = Object.assign({}, a.closed, b.closed);
+    } else {
+      Object.entries(win.log || {}).forEach(([k, v]) => { if (!(out.deleted.log[k] >= stamp(v))) out.log[k] = v; });
+      out.closed = Object.assign({}, win.closed);
+    }
+
+    const acts = new Map();
+    (a.activities || []).concat(b.activities || []).forEach((x) => {
+      if (out.deleted.act[x.id] >= (x.at || 0) && out.deleted.act[x.id]) return;
+      const cur = acts.get(x.id);
+      if (!cur || (cur.src === 'csv' && x.src !== 'csv') || (x.at || 0) > (cur.at || 0)) acts.set(x.id, x);
+    });
+    out.activities = [...acts.values()].sort((p, q) => q.startS - p.startS);
+    // registos que apontam para atividades que já não existem
+    Object.keys(out.log).forEach((k) => { const l = out.log[k]; if (l && l.activityId && !acts.has(l.activityId) && l.auto) delete out.log[k]; });
+    return out;
+  }
+
+  /**
+   * Regista as alterações feitas desde o último instantâneo: marca a hora (at) nos
+   * registos/atividades novos ou mudados e cria lápides para os apagados.
+   * Devolve true se mudou alguma coisa.
+   */
+  function track(S, snap, now) {
+    now = now || Date.now();
+    S.deleted = S.deleted || { log: {}, act: {} };
+    let changed = false;
+    const planJ = JSON.stringify(S.plan || null);
+    if (planJ !== snap.plan) { S.planAt = now; changed = true; }
+    const logs = {};
+    Object.entries(S.log || {}).forEach(([k, v]) => {
+      const j = JSON.stringify(Object.assign({}, v, { at: 0 }));
+      logs[k] = j;
+      if (snap.log[k] !== j) { v.at = now; changed = true; }
+    });
+    Object.keys(snap.log).forEach((k) => { if (!(k in logs)) { S.deleted.log[k] = now; changed = true; } });
+    const acts = {};
+    (S.activities || []).forEach((x) => {
+      acts[x.id] = 1;
+      if (!snap.act[x.id]) { x.at = x.at || now; changed = true; }
+    });
+    Object.keys(snap.act).forEach((id) => { if (!acts[id]) { S.deleted.act[id] = now; changed = true; } });
+    if (JSON.stringify(S.closed || {}) !== snap.closed) changed = true;
+    return changed;
+  }
+  function snapshot(S) {
+    const log = {};
+    Object.entries(S.log || {}).forEach(([k, v]) => { log[k] = JSON.stringify(Object.assign({}, v, { at: 0 })); });
+    const act = {}; (S.activities || []).forEach((x) => { act[x.id] = 1; });
+    return { plan: JSON.stringify(S.plan || null), log, act, closed: JSON.stringify(S.closed || {}) };
+  }
+  // Só o que vai para o servidor (sem dados locais de interface).
+  function payload(S) {
+    return { plan: S.plan, log: S.log, history: S.history, closed: S.closed, activities: S.activities, deleted: S.deleted, planAt: S.planAt || 0 };
+  }
+
+  /** Cliente HTTP. cfg = { url, token } */
+  async function request(cfg, method, path, body) {
+    const r = await fetch(cfg.url.replace(/\/+$/, '') + path, {
+      method, headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined, cache: 'no-store'
+    });
+    let j = null; try { j = await r.json(); } catch (e) { /* sem corpo */ }
+    return { status: r.status, body: j };
+  }
+
+  /**
+   * Uma ronda de sincronização. meta = { rev, dirty }. Devolve { state, meta, changedLocal }.
+   * Se houver conflito (409), junta e tenta de novo (até 3 vezes).
+   */
+  async function syncOnce(cfg, S, meta) {
+    let local = payload(S);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const g = await request(cfg, 'GET', '/state');
+      if (g.status !== 200) throw new Error(g.body && g.body.error || 'Erro ' + g.status);
+      const srv = g.body;
+      let next, changedLocal = false;
+      if (srv.rev === meta.rev && !meta.dirty) return { state: null, meta: Object.assign({}, meta, { at: Date.now(), error: null }), changedLocal: false };
+      if (srv.rev === meta.rev) next = local;                 // só eu mudei
+      else if (!meta.dirty && srv.data) { next = srv.data; changedLocal = true; } // só o outro aparelho mudou
+      else { next = merge(srv.data, local); changedLocal = true; } // os dois mudaram (ou servidor vazio)
+      const needPush = !srv.data || JSON.stringify(next) !== JSON.stringify(srv.data);
+      if (!needPush) return { state: changedLocal ? next : null, meta: { rev: srv.rev, dirty: false, at: Date.now(), error: null }, changedLocal };
+      const p = await request(cfg, 'PUT', '/state', { baseRev: srv.rev, data: next });
+      if (p.status === 200) return { state: changedLocal ? next : null, meta: { rev: p.body.rev, dirty: false, at: Date.now(), error: null }, changedLocal };
+      if (p.status !== 409) throw new Error(p.body && p.body.error || 'Erro ' + p.status);
+      local = next; meta = Object.assign({}, meta, { dirty: true }); // alguém gravou entretanto: repetir
+    }
+    throw new Error('Não foi possível sincronizar (muitas alterações em simultâneo).');
+  }
+
+  function newToken() {
+    const a = new Uint8Array(32); globalThis.crypto.getRandomValues(a);
+    return Array.from(a, (b) => 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 57]).join('').replace(/(.{8})(?=.)/g, '$1-');
+  }
+
+  return { merge, track, snapshot, payload, syncOnce, request, newToken, blank };
+});
+
+</script>
+<script>
 /* App de corrida — interface (vanilla JS, sem dependências). Usa window.RunEngine. */
 (function () {
   'use strict';
@@ -1419,11 +1560,59 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
   // ------------------------------------------------------------ estado
   let S = load() || { plan: null, log: {}, history: [], closed: {} };
   S.activities = S.activities || [];
+  const Y = window.RunSync;
+  S.deleted = S.deleted || { log: {}, act: {} };
+  let snap = Y.snapshot(S);
+
+  // ------------------------------------------------------- sincronização
+  const SYNC_KEY = 'app-corrida-sync', META_KEY = 'app-corrida-syncmeta';
+  const readLS = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } };
+  let syncCfg = readLS(SYNC_KEY);
+  let syncMeta = readLS(META_KEY) || { rev: 0, dirty: false };
+  function saveSyncMeta() { try { localStorage.setItem(META_KEY, JSON.stringify(syncMeta)); } catch (e) { /* */ } }
+  let syncTimer = null, syncBusy = false, syncAgain = false;
+  function scheduleSync(ms) { if (!syncCfg) return; clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(), ms || 0); }
+  async function syncNow(manual) {
+    if (!syncCfg || !navigator.onLine && !manual) return;
+    if (syncBusy) { syncAgain = true; return; }
+    syncBusy = true; ui.syncing = true; if (manual) render();
+    try {
+      const r = await Y.syncOnce(syncCfg, S, syncMeta);
+      syncMeta = r.meta;
+      if (r.state) {
+        const keepUi = { deleted: r.state.deleted };
+        S = Object.assign(Y.blank(), r.state, keepUi);
+        snap = Y.snapshot(S); persist();
+        if (S.plan && (ui.screen === 'create' || ui.screen === 'home')) { ui.screen = 'home'; ui.week = null; }
+        if (manual || r.changedLocal) toast('Dados atualizados com o outro aparelho.');
+      }
+    } catch (e) {
+      syncMeta.error = e.message || 'Sem ligação ao servidor.';
+      if (manual) toast('Sincronização: ' + syncMeta.error);
+    }
+    saveSyncMeta(); syncBusy = false; ui.syncing = false;
+    render();
+    if (syncAgain) { syncAgain = false; scheduleSync(500); }
+  }
+  function syncStatus() {
+    if (!syncCfg) return 'Desligada';
+    if (ui.syncing) return 'A sincronizar…';
+    if (syncMeta.error) return 'Erro: ' + syncMeta.error;
+    if (syncMeta.dirty) return 'Alterações por enviar';
+    if (!syncMeta.at) return 'Ligada';
+    const m = Math.round((Date.now() - syncMeta.at) / 60000);
+    return 'Sincronizado ' + (m < 1 ? 'agora mesmo' : m < 60 ? 'há ' + m + ' min' : 'há ' + Math.round(m / 60) + ' h');
+  }
   const ui = { screen: S.plan ? 'home' : 'create', week: null, wid: null, sheet: null, toast: null,
     draft: { mode: 'improve', goal: 10, days: 4, block: 10, strength: true, curDist: 10 } };
 
   function load() { try { return JSON.parse(localStorage.getItem(KEY)); } catch (e) { return null; } }
-  function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* armazenamento indisponível */ } }
+  function persist() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* armazenamento indisponível */ } }
+  // Guardar: marca o que mudou (para a sincronização) e agenda o envio para o servidor.
+  function save() {
+    if (Y.track(S, snap)) { snap = Y.snapshot(S); syncMeta.dirty = true; saveSyncMeta(); scheduleSync(1500); }
+    persist();
+  }
 
   // ---------------------------------------------------------- utilitários
   const esc = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1536,6 +1725,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       <div class="field"><span class="flabel">Dias de corrida por semana</span><div class="pills">${[3, 4, 5, 6].map((n) => `<button class="${d.days === n ? 'on' : ''}" data-act="draft" data-k="days" data-v="${n}" aria-label="${n} dias">${n}</button>`).join('')}</div></div>
       <button class="toggle ${d.strength ? 'on' : ''}" data-act="draft" data-k="strength" data-v="${!d.strength}"><span><b>Incluir treino de força</b><br><span class="small muted">1 sessão por semana, 30 min</span></span><span class="knob"><i></i></span></button>
       <button class="btn" data-act="generate">Gerar o meu plano</button>
+      ${!S.plan ? syncCard(true) : ''}
       ${!S.plan ? `<label class="btn ghost" for="f-import" style="cursor:pointer">Já tenho uma cópia de segurança: importar</label>
         <input id="f-import" type="file" accept="application/json,.json" style="display:none">` : ''}`;
   }
@@ -1891,14 +2081,15 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       ${trendsCard()}
       ${tests.length ? `<div class="card"><b>Testes e provas</b>${tests.map(([t, s]) => `<div class="between s13"><span class="muted">${esc(t)}</span><b>${E.fmtTime(s)}</b></div>`).join('')}</div>` : ''}
       ${(plan.adaptNotes || []).length ? `<div class="card"><b>Ajustes ao plano</b>${plan.adaptNotes.slice().reverse().map((n) => `<div class="s13"><span class="muted">S${n.week}:</span> ${esc(n.text)}</div>`).join('')}</div>` : ''}
+      ${syncCard(false)}
       <div class="card"><b>Cópia de segurança</b>
-        <span class="small muted" style="line-height:1.45">Os teus dados ficam só neste telemóvel. Guarda uma cópia de vez em quando (por exemplo no Google Drive) para não os perderes se mudares de telemóvel.</span>
+        <span class="small muted" style="line-height:1.45">${syncCfg ? 'Os teus dados estão no teu servidor e neste aparelho. Uma cópia extra (por exemplo no Google Drive) nunca faz mal.' : 'Os teus dados ficam só neste aparelho. Guarda uma cópia de vez em quando (por exemplo no Google Drive), ou liga a sincronização acima.'}</span>
         <div class="grid2"><button class="btn ghost" data-act="backup">Exportar</button>
         <label class="btn ghost" for="f-import" style="cursor:pointer">Importar</label></div>
         <input id="f-import" type="file" accept="application/json,.json" style="display:none">
       </div>
       <button class="btn ghost" data-act="go" data-to="create">Criar um plano novo</button>
-      <div class="rest">Versão 1.4.1</div>`;
+      <div class="rest">Versão 1.5.0</div>`;
   }
 
   function viewSheet() {
@@ -2100,6 +2291,25 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       <button class="btn ghost" data-act="closesheet">Cancelar</button></div></div>`;
   }
 
+  function syncCard(compact) {
+    return `<div class="card" style="gap:6px"><div class="between"><b>${compact ? 'Já usas a app noutro aparelho?' : 'Sincronização (telemóvel ↔ PC)'}</b>${syncCfg && !compact ? `<span class="small" style="color:${syncMeta.error ? '#FFD98A' : 'var(--ok)'}">●</span>` : ''}</div>
+      <span class="s13 muted" style="line-height:1.45">${syncCfg ? esc(syncStatus()) : 'Liga a app ao teu servidor para teres o mesmo plano, registos e corridas no telemóvel e no PC.'}</span>
+      <div class="grid2">${syncCfg ? '<button class="btn ghost" data-act="syncnow">Sincronizar agora</button>' : ''}<button class="btn ghost" data-act="syncsheet"${syncCfg ? '' : ' style="grid-column:1/-1"'}>${syncCfg ? 'Definições' : 'Ligar sincronização'}</button></div></div>`;
+  }
+  function viewSyncSheet() {
+    const c = syncCfg || {};
+    return `<div class="sheet" data-act="sheetbg"><div class="in" role="dialog" aria-label="Sincronização" style="max-height:90vh;overflow:auto">
+      <b style="font-size:17px">Sincronização</b>
+      <span class="s13 muted" style="line-height:1.5">Usa o <b>mesmo endereço e o mesmo código</b> no telemóvel e no PC. O código é a tua chave: não o partilhes.</span>
+      <div class="field"><label for="s-url">Endereço do servidor</label><input id="s-url" inputmode="url" autocapitalize="off" placeholder="https://app-corrida-sync.….workers.dev" value="${esc(c.url || '')}"></div>
+      <div class="field"><label for="s-token">Código de acesso</label><input id="s-token" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(c.token || '')}"></div>
+      <div class="grid2"><button class="btn ghost" data-act="gentoken">Gerar código novo</button><button class="btn ghost" data-act="copytoken">Copiar código</button></div>
+      <span class="small muted" style="line-height:1.4">Primeira vez: gera o código aqui, copia-o para a Cloudflare (segredo SYNC_TOKEN) e depois carrega em Ligar. No outro aparelho, escreve o mesmo endereço e código.</span>
+      <button class="btn" data-act="savesync">Ligar e sincronizar</button>
+      ${syncCfg ? '<button class="btn ghost" data-act="unsync">Desligar neste aparelho</button>' : ''}
+      <button class="btn ghost" data-act="closesheet">Cancelar</button></div></div>`;
+  }
+
   function viewConfirm() {
     return `<div class="sheet" data-act="sheetbg"><div class="in" role="dialog" aria-label="Criar plano novo">
       <b style="font-size:17px">Criar um plano novo?</b><span class="s13 muted">O plano atual e os treinos registados são substituídos.</span>
@@ -2126,7 +2336,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       <button class="${ui.screen === 'progress' ? 'on' : ''}" data-act="go" data-to="progress">${ic.chart}Progresso</button>
       <button data-act="go" data-to="create">${ic.target}Objetivo</button></div></nav>` : '';
     const chipsScroll = document.getElementById('chips') ? document.getElementById('chips').scrollLeft : null;
-    root.innerHTML = `<div class="app"><main>${html}</main>${nav}</div>${ui.sheet === 'watch' ? viewWatch() : ui.sheet === 'act' ? viewAct() : ui.sheet === 'manual' ? viewManual() : ui.sheet === 'feas' ? viewFeas() : ui.sheet === 'log' ? viewSheet() : ui.sheet === 'move' ? viewMove() : ui.sheet === 'limit' ? viewLimit() : ui.sheet === 'cross' ? viewCross() : ''}${ui.confirmNew ? viewConfirm() : ''}${ui.toast ? `<div class="toast" role="status">${esc(ui.toast)}</div>` : ''}`;
+    root.innerHTML = `<div class="app"><main>${html}</main>${nav}</div>${ui.sheet === 'sync' ? viewSyncSheet() : ui.sheet === 'watch' ? viewWatch() : ui.sheet === 'act' ? viewAct() : ui.sheet === 'manual' ? viewManual() : ui.sheet === 'feas' ? viewFeas() : ui.sheet === 'log' ? viewSheet() : ui.sheet === 'move' ? viewMove() : ui.sheet === 'limit' ? viewLimit() : ui.sheet === 'cross' ? viewCross() : ''}${ui.confirmNew ? viewConfirm() : ''}${ui.toast ? `<div class="toast" role="status">${esc(ui.toast)}</div>` : ''}`;
     const chips = document.getElementById('chips');
     if (chips) {
       if (chipsScroll != null && !ui.scrollChips) chips.scrollLeft = chipsScroll;
@@ -2164,6 +2374,31 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       }
       case 'generate': ui.draft.checkpoints = false; generate(); break;
       case 'next': nextPlan(v); break;
+      case 'syncsheet': ui.sheet = 'sync'; render(); break;
+      case 'syncnow': syncNow(true); break;
+      case 'gentoken': { const t = document.getElementById('s-token'); t.value = Y.newToken(); break; }
+      case 'copytoken': {
+        const t = document.getElementById('s-token').value.trim(); if (!t) { toast('Ainda não há código.', true); break; }
+        try { navigator.clipboard.writeText(t).then(() => toast('Código copiado.', true), () => toast('Não foi possível copiar; seleciona e copia à mão.', true)); } catch (e) { toast('Não foi possível copiar; seleciona e copia à mão.', true); }
+        break;
+      }
+      case 'savesync': {
+        const url = document.getElementById('s-url').value.trim(), token = document.getElementById('s-token').value.trim();
+        if (!/^https:\/\/[^\s/]+/.test(url) && !/^http:\/\/localhost/.test(url)) { toast('Endereço inválido (deve começar por https://).', true); break; }
+        if (token.length < 20) { toast('O código tem de ter pelo menos 20 caracteres.', true); break; }
+        (async () => {
+          try {
+            const r = await Y.request({ url, token }, 'GET', '/ping');
+            if (r.status !== 200) { toast(r.body && r.body.error ? r.body.error : 'O servidor respondeu com erro ' + r.status + '.', true); return; }
+          } catch (e) { toast('Não consegui falar com o servidor. Confirma o endereço.', true); return; }
+          const first = !syncCfg || syncCfg.url !== url || syncCfg.token !== token;
+          syncCfg = { url, token }; try { localStorage.setItem(SYNC_KEY, JSON.stringify(syncCfg)); } catch (e) { /* */ }
+          if (first) { syncMeta = { rev: 0, dirty: true }; saveSyncMeta(); } // 1.ª ligação: juntar o que houver dos dois lados
+          ui.sheet = false; await syncNow(true);
+        })();
+        break;
+      }
+      case 'unsync': syncCfg = null; try { localStorage.removeItem(SYNC_KEY); localStorage.removeItem(META_KEY); } catch (e) { /* */ } syncMeta = { rev: 0, dirty: false }; ui.sheet = false; toast('Sincronização desligada neste aparelho. Os dados continuam aqui.'); break;
       case 'openact': ui.aid = v; ui.sheet = 'act'; render(); break;
       case 'manualsheet': ui.sheet = 'manual'; render(); break;
       case 'savemanual': {
@@ -2314,6 +2549,11 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
   }
 
   render();
+  // Sincroniza ao abrir, ao voltar à app, ao recuperar a rede e a cada 5 min (só se estiver ligada).
+  syncNow();
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+  window.addEventListener('online', () => syncNow());
+  setInterval(() => { if (document.visibilityState === 'visible') syncNow(); }, 5 * 60 * 1000);
 })();
 
 </script>

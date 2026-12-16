@@ -12,6 +12,7 @@ const assemble = (head, fonts) => r('index.template.html')
   .replace('/*ENGINE*/', () => r('engine.js'))
   .replace('/*DATA*/', () => r('activities.js'))
   .replace('/*FITW*/', () => r('fitworkout.js'))
+  .replace('/*SYNC*/', () => r('sync.js'))
   .replace('/*APP*/', () => r('app.js').replace('__APP_VERSION__', pkg.version));
 
 // 1) ficheiro único

@@ -1,5 +1,5 @@
 /* Service worker: guarda a app no telemóvel para funcionar sem internet. */
-const VERSION = '1.4.1-1797206190274';
+const VERSION = '1.5.0-1797256077114';
 const CACHE = 'app-corrida-' + VERSION;
 const FILES = ["./","./index.html","./manifest.webmanifest","./icons/apple-touch-icon.png","./icons/favicon.png","./icons/icon-192.png","./icons/icon-512.png","./icons/icon-maskable-512.png","./fonts/barlow-condensed-latin-600-normal.woff2","./fonts/barlow-condensed-latin-700-normal.woff2","./fonts/inter-latin-400-normal.woff2","./fonts/inter-latin-500-normal.woff2","./fonts/inter-latin-600-normal.woff2","./fonts/inter-latin-700-normal.woff2"];
 

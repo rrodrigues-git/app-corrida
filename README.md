@@ -1,4 +1,4 @@
-# App de corrida — v1.4.1
+# App de corrida — v1.5
 
 App web (PWA) de planos de corrida, no estilo do Runna, com planos baseados em evidência científica.
 
@@ -47,6 +47,13 @@ Dados: ficam no telemóvel. Em **Progresso → Cópia de segurança** exportas/i
 - Sessões: o formato avança dentro de cada fase (limiar 5 min → 20 min seguidos; intervalos 400 m → 1-1,2 km;
   repetições 200 → 400 m), com o trabalho total sempre dentro dos limites de Daniels.
 - Força: base → carga → potência → manutenção.
+
+## Sincronização telemóvel ↔ PC (v1.5)
+- Servidor próprio na Cloudflare (gratuito): `server/worker.js` + KV. Guia passo a passo em `server/LEIA-ME.md`.
+- Protegido por código de acesso (segredo SYNC_TOKEN); só aceita pedidos do site da app.
+- A app sincroniza ao abrir, ao voltar a ela, ao recuperar a rede e após cada alteração. Alterações feitas
+  nos dois aparelhos juntam-se (o mais recente ganha; apagados não reaparecem; plano novo substitui o antigo).
+- Testes: `test/sync.test.js` (junção) e `test/worker.test.mjs` (servidor); `server/dev.mjs` imita a Cloudflare.
 
 ## CSV do Garmin Connect (v1.4.1)
 - Importa a lista "Exportar CSV" da página Atividades do Garmin Connect (colunas em português, inglês ou
