@@ -143,12 +143,13 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
   const rng = (p, fast, slow) => [Math.round(p - fast), Math.round(p + slow)];
   const zones = (P, rp) => ({
     E: P.E, rec: [Math.round(P.E[1]), Math.round(P.E[1] + 20)], firm: [Math.round(P.E[0] - 8), Math.round(P.E[0] + 2)],
-    M: rng(P.M, 5, 10), T: rng(P.T, 4, 4), I: rng(P.I, 4, 4), R: rng(P.R, 3, 3), RP: rng(rp, 3, 3)
+    M: rng(P.M, 5, 10), T: rng(P.T, 4, 4), I: rng(P.I, 4, 4), IR: rng((P.I + P.R) / 2, 3.5, 3.5), R: rng(P.R, 3, 3), RP: rng(rp, 3, 3)
   });
 
   // ------------------------------------------------------------ passos
   const run = (o) => Object.assign({ kind: 'run' }, o);
-  const rec = (s, label) => ({ kind: 'recovery', durationS: Math.round(s), pace: null, label: label || 'Trote', rpe: RPE.rec });
+  // Descansos a partir de 1 min arredondados a 15 s (fáceis de seguir no relógio).
+  const rec = (s, label) => ({ kind: 'recovery', durationS: s >= 60 ? Math.round(s / 15) * 15 : Math.round(s), pace: null, label: label || 'Trote', rpe: RPE.rec });
   const dist = (m) => (m >= 1000 ? (m / 1000).toString().replace('.', ',') + ' km' : m + ' m');
   // Escolhe o elemento da lista (ordenada do mais fácil para o mais exigente) com o progresso.
   function byProgress(list, pp) {
@@ -168,6 +169,13 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     const under = ok.filter((x) => work(x) <= target + 1e-6);
     return under.length ? under[under.length - 1] : ok[0];
   }
+  // Intervalos: blocos curtos correm-se mais depressa. Até 300 m ao ritmo de repetições, até 500 m
+  // a meio caminho (≈ velocidade do VO2máx), daí para cima ao ritmo de intervalos. (Heurística.)
+  const repZone = (c, m) => (m <= 300 ? c.z.R : m <= 500 ? c.z.IR : c.z.I);
+  const repWorkS = (c, m) => { const z = repZone(c, m); return m / 1000 * (z[0] + z[1]) / 2; };
+  const repRest = (c, m) => Math.max(60, repWorkS(c, m) * (m <= 300 ? 1.5 : m <= 500 ? 1.1 : 0.9));
+  // Daniels: cada bloco ao ritmo de intervalos dura no máximo ~5 min.
+  const okBlock = (c, m) => m / 1000 * c.paces.I <= 330;
   const sum = (a) => a.reduce((x, y) => x + y, 0);
   // Sequência com recuperação entre blocos (sem recuperação no fim).
   function ladder(blocks, mk, recS) {
@@ -184,8 +192,8 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     tprog: 'Tempo progressivo: começa moderado e acaba no limiar. Ensina a acelerar com o cansaço, como na segunda metade de uma prova.',
     idist: 'Intervalos por distância: trabalham o VO2máx, a tua potência aeróbia máxima. As distâncias fixas permitem comparar de semana para semana.',
     itime: 'Intervalos por tempo: mesmo estímulo de VO2máx, mas medidos ao minuto. Bons para qualquer terreno e para dias de vento.',
-    i3030: '30/30: rajadas curtas ao ritmo de intervalos com recuperação igual. Acumulas muito tempo perto do VO2máx com menos fadiga do que em séries longas.',
-    iladder: 'Escada: distâncias diferentes à mesma intensidade. Treina o VO2máx e a capacidade de ajustar o esforço a cada bloco.',
+    i3030: '30/30: rajadas curtas perto da velocidade do VO2máx, com recuperação igual. Acumulas muito tempo perto do VO2máx com menos fadiga do que em séries longas.',
+    iladder: 'Distâncias variadas: os blocos longos trabalham o VO2máx e os curtos, mais rápidos, a velocidade e a economia de corrida.',
     ihill: 'Subidas: força específica e VO2máx com menos impacto nas pernas do que em plano.',
     rdist: 'Repetições curtas e rápidas: melhoram a economia e a técnica de corrida. Recuperação completa para manter a qualidade.',
     rhill: 'Rampas curtas: potência e técnica (joelhos altos, braços ativos) com pouca fadiga.',
@@ -206,6 +214,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
   const TIP = {
     T: 'Esforço "confortavelmente duro" (RPE 6–7): consegues dizer frases curtas. Com calor ou subidas guia-te pelo esforço, não pelo ritmo. Erro comum: começar rápido demais.',
     I: 'Forte mas sustentável (RPE 8–9): o último bloco deve sair ao mesmo ritmo do primeiro. Se não conseguires, abranda 3–5 s/km. Recupera a trotar.',
+    ladder: 'Muda de ritmo com a distância: solto e rápido nos curtos, controlado nos longos. Vê o ritmo de cada bloco antes de arrancar. Nos longos não tentes manter o ritmo dos curtos.',
     R: 'Rápido e descontraído, nunca a sprintar: ombros soltos, passada leve. Recupera por completo entre repetições.',
     RP: 'Corre ao ritmo de prova sem ir mais rápido: o objetivo é memorizar a sensação. Usa os sapatos da prova.',
     hill: 'Subida moderada (4–8%), 100–300 m. Sem subidas: passadeira a 5–6% ou o mesmo treino em plano ao ritmo de intervalos.',
@@ -236,7 +245,8 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
   } });
   add({ id: 'T-cont', type: 'threshold', phases: ['build', 'specific', 'maintain'], build(c) {
     const l = fit([15, 18, 20, 25, 30], (x) => x, c, c.cap.T); if (!l) return null;
-    return c.B.make('threshold', `Limiar ${l} min seguidos`, [c.B.wu(), run({ durationS: l * 60, pace: c.z.T, label: 'Limiar', rpe: RPE.T }), c.B.cd()], WHY.tcont, TIP.T);
+    const slow = l >= 30 ? 5 : l >= 25 ? 3 : 0; // acima de 20 min seguidos, um pouco mais lento (Daniels; valores aproximados)
+    return c.B.make('threshold', `Limiar ${l} min seguidos`, [c.B.wu(), run({ durationS: l * 60, pace: c.z.T.map((x) => x + slow), label: 'Limiar', rpe: RPE.T }), c.B.cd()], WHY.tcont, TIP.T);
   } });
   add({ id: 'T-alt', type: 'threshold', phases: ['build', 'specific', 'maintain'], build(c) {
     const combos = [];
@@ -257,10 +267,10 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
 
   // --- intervalos (cap.I em metros ao ritmo de intervalos)
   add({ id: 'I-dist', type: 'interval', phases: all, build(c) {
-    const f = byProgress(lengthsReps([400, 500, 600, 800, 1000, 1200], c.cap.I, 3, 8), c.pp); if (!f) return null;
-    const [m, r] = f; const workS = m / 1000 * c.paces.I;
+    const f = byProgress(lengthsReps([400, 500, 600, 800, 1000, 1200].filter((m) => okBlock(c, m)), c.cap.I, 3, 8), c.pp); if (!f) return null;
+    const [m, r] = f;
     return c.B.make('interval', `Intervalos ${r}×${dist(m)}`, [c.B.wu(),
-      { kind: 'repeat', times: r, steps: [run({ distanceM: m, pace: c.z.I, label: 'Intervalo', rpe: RPE.I }), rec(Math.max(60, workS * 0.9))] }, c.B.cd()], WHY.idist, TIP.I);
+      { kind: 'repeat', times: r, steps: [run({ distanceM: m, pace: repZone(c, m), label: 'Intervalo', rpe: RPE.I }), rec(repRest(c, m))] }, c.B.cd()], WHY.idist, TIP.I);
   } });
   add({ id: 'I-time', type: 'interval', phases: ['build', 'specific', 'maintain'], build(c) {
     const f = byProgress(lengthsReps([2, 3, 4, 5], c.cap.I, 3, 6, (min) => min * 60 / c.paces.I * 1000), c.pp); if (!f) return null;
@@ -272,15 +282,15 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     const per = 30 / c.paces.I * 1000;
     const r = fit([10, 12, 14, 16, 18, 20], (x) => x * per, c, c.cap.I); if (!r) return null;
     return c.B.make('interval', `30/30 × ${r}`, [c.B.wu(),
-      { kind: 'repeat', times: r, steps: [run({ durationS: 30, pace: c.z.I, label: 'Rápido', rpe: RPE.I }), rec(30)] }, c.B.cd()], WHY.i3030, TIP.I);
+      { kind: 'repeat', times: r, steps: [run({ durationS: 30, pace: c.z.IR, label: 'Rápido', rpe: RPE.I }), rec(30)] }, c.B.cd()], WHY.i3030, TIP.I);
   } });
   add({ id: 'I-ladder', type: 'interval', phases: ['build', 'specific', 'maintain'], build(c) {
     const sets = [[200, 400, 600, 400, 200], [400, 600, 800, 600, 400], [200, 400, 600, 800, 1000], [1000, 800, 600, 400, 200],
-      [400, 800, 1200, 800, 400], [600, 1000, 1400, 1000, 600], [800, 1200, 1600, 1200, 800]];
-    const s = fit(sets, sum, c, c.cap.I); if (!s) return null;
+      [400, 800, 1200, 800, 400], [600, 800, 1000, 800, 600], [800, 1000, 1200, 1000, 800], [400, 800, 1000, 1200, 1000, 800, 400]];
+    const s = fit(sets.filter((x) => x.every((m) => okBlock(c, m))), sum, c, c.cap.I); if (!s) return null;
     const sym = s[0] === s[s.length - 1];
     return c.B.make('interval', `${sym ? 'Pirâmide' : 'Escada'} ${s.join('-')} m`, [c.B.wu(),
-      ...ladder(s, (m) => run({ distanceM: m, pace: c.z.I, label: 'Intervalo', rpe: RPE.I }), (m) => Math.max(60, m / 1000 * c.paces.I * 0.9)), c.B.cd()], WHY.iladder, TIP.I);
+      ...ladder(s, (m) => run({ distanceM: m, pace: repZone(c, m), label: 'Intervalo', rpe: RPE.I }), (m) => repRest(c, m)), c.B.cd()], WHY.iladder, TIP.ladder);
   } });
   add({ id: 'I-hill', type: 'interval', phases: ['build', 'maintain'], build(c) {
     const combos = [];
@@ -314,32 +324,36 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
   // --- ritmo de prova (cap.RP em metros ao ritmo de prova)
   const RP_LEN = { 5: [800, 1000, 1200, 1600], 10: [1000, 1500, 2000, 2500, 3000],
     21.1: [2000, 3000, 4000, 5000, 6000], 42.2: [6000, 8000, 10000, 12000, 14000, 16000] };
+  // Volume total ao ritmo de prova: nunca perto da prova inteira nas distâncias longas.
+  const rpCap = (c) => Math.min(c.cap.RP, c.PK <= 5 ? 5000 : c.PK <= 10 ? 8000 : c.PK <= 21.1 ? 12000 : Infinity);
+  // Descanso curto (1:30 a 3 min): o objetivo é acumular ritmo de prova, não recuperar por completo.
+  const rpRest = (c, m) => Math.max(90, Math.min(180, m / 1000 * c.racePace * (c.PK <= 5 ? 0.6 : c.PK <= 10 ? 0.4 : 0.2)));
   const rpPace = (c) => ({ pace: c.z.RP, label: 'Ritmo de prova', rpe: rpeRace(c.PK) });
   add({ id: 'RP-dist', type: 'racepace', phases: ['specific', 'taper', 'test'], build(c) {
     const single = c.PK >= 42;
-    const f = byProgress(lengthsReps(RP_LEN[c.PK] || RP_LEN[10], c.cap.RP, single ? 1 : 2, single ? 1 : 6), c.pp)
+    const f = byProgress(lengthsReps(RP_LEN[c.PK] || RP_LEN[10], rpCap(c), single ? 1 : 2, single ? 1 : 6), c.pp)
       || [(RP_LEN[c.PK] || RP_LEN[10])[0], single ? 1 : 2];
-    const [m, r] = f; const workS = m / 1000 * c.racePace;
-    const main = r > 1 ? { kind: 'repeat', times: r, steps: [run(Object.assign({ distanceM: m }, rpPace(c))), rec(Math.max(60, workS * 0.9))] }
+    const [m, r] = f;
+    const main = r > 1 ? { kind: 'repeat', times: r, steps: [run(Object.assign({ distanceM: m }, rpPace(c))), rec(rpRest(c, m))] }
       : run(Object.assign({ distanceM: m }, rpPace(c)));
     return c.B.make('racepace', `Ritmo de prova ${r > 1 ? r + '×' : ''}${dist(m)}`, [c.B.wu(), main, c.B.cd()], WHY.rpdist, TIP.RP);
   } });
   add({ id: 'RP-mix', type: 'racepace', phases: ['specific'], build(c) {
     if (c.PK > 10) return null;
     const L = c.PK <= 5 ? [600, 800, 1000, 1200] : [800, 1000, 1200, 1600];
-    const f = byProgress(lengthsReps(L, c.cap.RP, 2, 5, (m) => m + 200), c.pp); if (!f) return null;
+    const f = byProgress(lengthsReps(L, rpCap(c) * 0.8, 2, 5, (m) => m + 200), c.pp); if (!f) return null;
     const [m, r] = f;
     return c.B.make('racepace', `Ritmo de prova ${r}×(${dist(m)} + 200 m rápido)`, [c.B.wu(),
-      { kind: 'repeat', times: r, steps: [run(Object.assign({ distanceM: m }, rpPace(c))), run({ distanceM: 200, pace: c.z.I, label: 'Mudança rápida', rpe: RPE.I }), rec(90)] }, c.B.cd()], WHY.rpmix, TIP.RP);
+      { kind: 'repeat', times: r, steps: [run(Object.assign({ distanceM: m }, rpPace(c))), run({ distanceM: 200, pace: c.PK <= 5 ? c.z.R : c.z.I, label: 'Mudança rápida', rpe: RPE.I }), rec(Math.max(120, rpRest(c, m)))] }, c.B.cd()], WHY.rpmix, TIP.RP);
   } });
   add({ id: 'RP-cont', type: 'racepace', phases: ['specific'], build(c) {
     if (c.PK <= 10) return null;
     if (c.PK >= 42) { // maratona: 2 blocos com pausa curta
-      const m = fit([4000, 5000, 6000, 8000], (x) => x * 2, c, c.cap.RP); if (!m) return null;
+      const m = fit([4000, 5000, 6000, 8000], (x) => x * 2, c, rpCap(c)); if (!m) return null;
       return c.B.make('racepace', `Ritmo de prova 2×${dist(m)}`, [c.B.wu(),
         { kind: 'repeat', times: 2, steps: [run(Object.assign({ distanceM: m }, rpPace(c))), rec(180, 'Fácil')] }, c.B.cd()], WHY.rpcont, TIP.RP);
     }
-    const m = fit([3000, 4000, 5000, 6000, 8000], (x) => x, c, c.cap.RP); if (!m) return null;
+    const m = fit([3000, 4000, 5000, 6000, 8000], (x) => x, c, rpCap(c)); if (!m) return null;
     return c.B.make('racepace', `Ritmo de prova ${dist(m)} seguidos`, [c.B.wu(), run(Object.assign({ distanceM: m }, rpPace(c))), c.B.cd()], WHY.rpcont, TIP.RP);
   } });
 
@@ -2134,7 +2148,12 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     const st = [];
     const walk = (l) => l.forEach((s) => s.kind === 'repeat' ? walk(s.steps) : st.push(s));
     walk(w.steps);
-    const key = st.find((s) => s.kind === 'run' && s.label !== 'Fácil') || st.find((s) => s.kind === 'run');
+    // o bloco que define o treino: o mais longo com a intensidade principal
+    const main = { threshold: ['Limiar'], interval: ['Intervalo', 'Rápido'], racepace: ['Ritmo de prova'], long: ['Ritmo de prova', 'Moderado', 'Fácil'] }[w.type] || [];
+    const len = (s) => s.distanceM || s.durationS * 4;
+    const lab = main.find((l) => st.some((s) => s.kind === 'run' && s.label === l));
+    const key = lab ? st.filter((s) => s.label === lab).sort((a, b) => len(b) - len(a))[0]
+      : st.find((s) => s.kind === 'run' && s.label !== 'Fácil') || st.find((s) => s.kind === 'run');
     return key && key.pace ? paceTxt(key.pace) : '';
   }
   function subtitle(w) {
@@ -2449,7 +2468,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     return out.join('');
   }
   function stepHtml(s) {
-    const t = s.distanceM ? (s.distanceM >= 1000 ? kmTxt(s.distanceM / 1000) + ' km' : s.distanceM + ' m') : (s.durationS >= 60 ? Math.round(s.durationS / 6) / 10 + ' min' : s.durationS + ' s');
+    const t = s.distanceM ? (s.distanceM >= 1000 ? kmTxt(s.distanceM / 1000) + ' km' : s.distanceM + ' m') : (s.durationS >= 60 ? (s.durationS % 60 ? E.fmtPace(s.durationS) : s.durationS / 60) + ' min' : s.durationS + ' s');
     const c = s.kind === 'recovery' ? '#3A404D' : s.kind === 'warmup' || s.kind === 'cooldown' || s.label === 'Fácil' ? 'var(--easy)' : 'var(--acc)';
     const rpe = s.rpe ? `Esforço ${s.rpe[0] === s.rpe[1] ? s.rpe[0] : s.rpe[0] + '–' + s.rpe[1]}/10` : '';
     const sub = s.kind === 'recovery' ? 'Trote leve ou andar' : s.note ? s.note + (rpe ? ' · ' + rpe : '') : s.pace ? rpe : s.kind === 'run' ? 'Dá o máximo, de forma uniforme' : rpe;
@@ -2622,7 +2641,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
         <input id="f-import" type="file" accept="application/json,.json" style="display:none">
       </div>
       <button class="btn ghost" data-act="go" data-to="create">Criar um plano novo</button>
-      <div class="rest">Versão 1.9.0</div>`;
+      <div class="rest">Versão 1.9.2</div>`;
   }
 
   function viewSheet() {
@@ -2915,9 +2934,9 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       const st = await Y.request(syncCfg, 'GET', '/intervals/status');
       icuState.configured = !!(st.body && st.body.configured);
       if (!icuState.configured) throw new Error('O servidor ainda não tem a chave do intervals.icu (segredo INTERVALS_KEY).');
-      const r = await Y.request(syncCfg, 'POST', '/intervals/sync', body);
+      const r = await Y.request(syncCfg, 'POST', '/intervals/sync', manual ? Object.assign({ fresh: true }, body) : body);
       if (r.status !== 200) throw new Error((r.body && r.body.error) || 'Erro ' + r.status);
-      icuState.sig = sig; icuState.error = null; icuState.n = body.events.length;
+      icuState.sig = sig; icuState.error = null; icuState.noT = !!r.body.noThreshold; icuState.n = body.events.length;
       if (manual) toast(`Enviados ${body.events.length} treinos dos próximos 14 dias. O intervals.icu passa-os ao Garmin (7 dias de cada vez).`);
     } catch (e) {
       icuState.error = e.message || 'Sem ligação.';
@@ -2925,6 +2944,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     }
     icuState.at = Date.now(); saveIcu(); icuBusy = false; if (manual) { ui.busy = null; render(); }
   }
+  function icuT() { const w = S.plan && S.plan.weeks[Math.min(S.plan.weeks.length, Math.max(1, todayPos().week)) - 1]; const t = w && (w.paces || S.plan.paces).T; return t ? E.fmtPace(t) : ''; }
   function icuCard() {
     const m = icuState.at ? Math.round((Date.now() - icuState.at) / 60000) : null;
     const when = m == null ? '' : m < 1 ? 'agora mesmo' : m < 60 ? 'há ' + m + ' min' : 'há ' + Math.round(m / 60) + ' h';
@@ -2934,6 +2954,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
           : 'Envia os treinos para o intervals.icu, que os passa ao Garmin Connect e ao relógio.';
     return `<div class="card" style="gap:6px"><div class="between"><b>Relógio: intervals.icu → Garmin</b>${icuState.configured && !icuState.error ? '<span class="small" style="color:var(--ok)">●</span>' : ''}</div>
       <span class="s13 muted" style="line-height:1.45">${esc(status)}</span>
+      ${icuState.noT && !icuState.error ? `<span class="s13" style="line-height:1.45;color:#FFD98A">O relógio não vai mostrar os ritmos: falta o teu ritmo de limiar no intervals.icu (Settings → Run → Threshold pace${icuT() ? ': ' + icuT() + ' /km' : ''}). Depois carrega em "Enviar treinos agora".</span>` : ''}
       ${syncCfg ? '<button class="btn ghost" data-act="icunow">Enviar treinos agora</button>' : ''}</div>`;
   }
   function syncCard(compact) {
