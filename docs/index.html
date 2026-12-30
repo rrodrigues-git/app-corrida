@@ -1270,7 +1270,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     0x8B: [2, 'u', 0x0000], 0x8C: [4, 'u', 0x00000000], 0x0D: [1, 'u', 0xFF], 0x8E: [8, 'skip'], 0x8F: [8, 'skip'], 0x90: [8, 'skip'] };
   const WANT = {
     18: { 2: 'start', 253: 'end', 5: 'sport', 7: 'elapsed', 8: 'timer', 9: 'dist', 14: 'speed', 124: 'espeed', 16: 'hr', 17: 'maxhr', 22: 'ascent' },
-    19: { 2: 'start', 8: 'timer', 9: 'dist', 13: 'speed', 110: 'espeed', 15: 'hr' },
+    19: { 2: 'start', 8: 'timer', 9: 'dist', 13: 'speed', 110: 'espeed', 15: 'hr', 23: 'in', 71: 'si' },
     20: { 253: 'ts', 3: 'hr', 5: 'dist', 6: 'speed', 73: 'espeed' }
   };
 
@@ -1341,7 +1341,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       const timer = s.timer != null ? s.timer / 1000 : s.elapsed != null ? s.elapsed / 1000 : null;
       const recs = m.records.filter((r) => r.ts != null && r.dist != null).map((r) => ({ t: r.ts + FIT_EPOCH, d: r.dist / 100, hr: r.hr || null }));
       const dist = s.dist != null ? s.dist / 100 : recs.length ? recs[recs.length - 1].d : 0;
-      const laps = m.laps.map((l) => ({ distM: (l.dist || 0) / 100, timeS: (l.timer || 0) / 1000, hr: l.hr || null }))
+      const laps = m.laps.map((l) => ({ distM: (l.dist || 0) / 100, timeS: (l.timer || 0) / 1000, hr: l.hr || null, si: l.si, in: l.in }))
         .filter((l) => l.distM > 0 && l.timeS > 0);
       acts.push(finalize({ startS, distM: dist, timeS: timer || (recs.length ? recs[recs.length - 1].t - recs[0].t : 0),
         hr: s.hr || avgHr(recs), maxHr: s.maxhr || null, ascent: s.ascent || null, laps, recs }));
@@ -1544,6 +1544,21 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     throw new Error('formato não suportado');
   }
 
+  /** Lê um ficheiro sem nome, pelo conteúdo (o intervals.icu devolve o original comprimido em gzip). */
+  async function parseAuto(buf, depth) {
+    const u = new Uint8Array(buf);
+    if (u.length < 12) throw new Error('ficheiro vazio');
+    if (u[0] === 0x1f && u[1] === 0x8b && !(depth > 2)) {
+      return parseAuto(await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer(), (depth || 0) + 1);
+    }
+    if (u[0] === 0x50 && u[1] === 0x4b) return parseFile('x.zip', buf);
+    if (u[8] === 0x2e && u[9] === 0x46 && u[10] === 0x49 && u[11] === 0x54) return parseFit(buf);
+    const t = new TextDecoder().decode(buf);
+    if (/<gpx\b/i.test(t.slice(0, 2000))) return parseGpx(t);
+    if (/<TrainingCenterDatabase\b/i.test(t.slice(0, 2000))) return parseTcx(t);
+    throw new Error('formato não suportado');
+  }
+
   // ----------------------------------------------------------- análise
   function avgHr(recs) { const h = recs.map((r) => r.hr).filter((x) => x > 30 && x < 240); return h.length ? Math.round(h.reduce((a, b) => a + b, 0) / h.length) : null; }
   function movingTime(recs) { // ignora pausas > 30 s sem movimento
@@ -1575,7 +1590,8 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     const timeS = Math.round(a.timeS);
     const act = { id: 'a' + Math.round(a.startS), startS: Math.round(a.startS), distKm: Math.round(a.distM / 10) / 100, timeS,
       paceS: a.distM > 0 ? Math.round(timeS / (a.distM / 1000)) : null, hr: a.hr || null, maxHr: a.maxHr || null, ascent: a.ascent || null,
-      laps: (a.laps || []).map((l) => ({ distM: Math.round(l.distM), timeS: Math.round(l.timeS), hr: l.hr || null })), best };
+      laps: (a.laps || []).map((l) => Object.assign({ distM: Math.round(l.distM), timeS: Math.round(l.timeS), hr: l.hr || null },
+        l.si != null ? { si: l.si } : {}, l.in ? { in: l.in } : {})), best }; // si: passo do treino no relógio; in: intensidade (1/4 = recuperação)
     return act;
   }
 
@@ -1658,7 +1674,188 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
   // Eficiência aeróbia: metros por batimento em corridas fáceis (sobe com a forma).
   function efficiency(act) { return act.hr && act.timeS ? Math.round((act.distKm * 1000) / (act.timeS / 60) / act.hr * 100) / 100 : null; }
 
-  return { parseFile, parseFit, parseGpx, parseTcx, parseCsv, bestEfforts, baseline, matchActivities, vdotOf, efficiency, localIso, dayIndex, EFFORTS };
+  return { parseFile, parseAuto, parseFit, parseGpx, parseTcx, parseCsv, bestEfforts, baseline, matchActivities, vdotOf, efficiency, localIso, dayIndex, EFFORTS };
+});
+
+/*
+ * Compara uma corrida feita com o treino planeado, bloco a bloco.
+ *
+ * O relógio grava uma volta por cada passo do treino. As voltas alinham-se com os passos
+ * por ordem (programação dinâmica), pela duração ou distância de cada um: assim aguenta
+ * voltas a mais (autolap), blocos saltados ou um treino que ficou a meio. Se as voltas
+ * não corresponderem ao treino, não inventa: diz que não dá para comparar.
+ *
+ * Heurísticas (não são regras científicas): margem de 2 s/km nos blocos e 5 s/km nas
+ * corridas fáceis; blocos com menos de 40 s não se avaliam (o ritmo do GPS não chega lá).
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.RunCompare = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+  const TOL = 2, TOL_EASY = 5, SHORT_S = 40;
+  const EASY = ['Fácil', 'Muito fácil'];
+  const mid = (p) => (p[0] + p[1]) / 2;
+
+  /** Passos do treino em sequência, com as repetições desdobradas. */
+  function flatten(steps) {
+    const out = [];
+    const walk = (list) => list.forEach((s) => {
+      if (s.kind === 'repeat') { for (let i = 0; i < s.times; i++) walk(s.steps); return; }
+      const pace = Array.isArray(s.pace) ? s.pace : null;
+      const role = s.kind === 'recovery' ? 'rec' : s.kind === 'warmup' || s.kind === 'cooldown' ? 'edge'
+        : EASY.includes(s.label) ? 'easy' : s.label === 'Aceleração' ? 'stride' : 'key';
+      out.push({ label: s.label, role, pace, distM: s.distanceM || null, timeS: s.durationS || null,
+        estS: s.durationS || (pace ? s.distanceM / 1000 * mid(pace) : null) });
+    });
+    walk(steps);
+    const n = {}, k = {};
+    out.forEach((s) => { if (s.role === 'key') n[s.label] = (n[s.label] || 0) + 1; });
+    out.forEach((s) => { if (s.role === 'key') { k[s.label] = (k[s.label] || 0) + 1; s.n = k[s.label]; s.of = n[s.label]; } });
+    return out;
+  }
+  const join = (a, b) => ({ distM: a.distM + b.distM, timeS: a.timeS + b.timeS, si: a.si, in: a.in,
+    hr: a.hr && b.hr ? Math.round((a.hr * a.timeS + b.hr * b.timeS) / (a.timeS + b.timeS)) : a.hr || b.hr || null });
+
+  // Voltas seguidas do mesmo passo (o autolap parte um passo em várias) juntam-se.
+  function mergeLaps(laps) {
+    const idx = laps.length > 1 && laps.filter((l) => l.si != null).length >= laps.length * 0.6;
+    if (!idx) return { idx: false, laps: laps.slice() };
+    const out = [];
+    laps.forEach((l) => { const p = out[out.length - 1]; if (p && p.si != null && p.si === l.si) out[out.length - 1] = join(p, l); else out.push(l); });
+    return { idx: true, laps: out };
+  }
+
+  const MAXLOG = { key: Math.log(1.6), stride: Math.log(2), rec: Math.log(3), easy: Math.log(2.5), edge: Math.log(5) };
+  const WEIGHT = { key: 1, stride: 0.6, rec: 0.6, easy: 0.4, edge: 0.2 };
+  const SKIP = { key: 1, stride: 0.5, rec: 0.5, easy: 0.6, edge: 0.3 };
+  function stepCost(s, l) {
+    const plan = s.distM || s.timeS, act = s.distM ? l.distM : l.timeS;
+    if (!(act > 0)) return Infinity;
+    const r = Math.abs(Math.log(act / plan));
+    if (r > MAXLOG[s.role]) return Infinity;
+    const rest = l.in === 1 || l.in === 4;
+    return r * WEIGHT[s.role] + (rest && s.role === 'key' ? 0.6 : 0);
+  }
+  /** Devolve, para cada passo, a volta (ou voltas juntas) que lhe corresponde, ou null. */
+  function align(steps, laps, maxJoin) {
+    const n = steps.length, m = laps.length;
+    const C = Array.from({ length: n + 1 }, () => new Float64Array(m + 1).fill(Infinity));
+    const B = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(null));
+    C[0][0] = 0;
+    const skipLap = (i, l) => (l.timeS < 10 || l.distM < 25 ? 0.02 : i === n ? 0.1 : 0.4);
+    for (let i = 0; i <= n; i++) for (let j = 0; j <= m; j++) {
+      const c = C[i][j]; if (c === Infinity) continue;
+      if (j < m) { const v = c + skipLap(i, laps[j]); if (v < C[i][j + 1]) { C[i][j + 1] = v; B[i][j + 1] = ['lap']; } }
+      if (i < n) {
+        const v = c + SKIP[steps[i].role]; if (v < C[i + 1][j]) { C[i + 1][j] = v; B[i + 1][j] = ['step']; }
+        let l = null;
+        for (let k = 1; k <= maxJoin && j + k <= m; k++) {
+          l = l ? join(l, laps[j + k - 1]) : laps[j];
+          const sc = stepCost(steps[i], l); if (sc === Infinity) continue;
+          const w = c + sc + 0.01 * (k - 1);
+          if (w < C[i + 1][j + k]) { C[i + 1][j + k] = w; B[i + 1][j + k] = ['match', k, l, sc]; }
+        }
+      }
+    }
+    const got = new Array(n).fill(null), cost = new Array(n).fill(null);
+    let i = n, j = m;
+    while (i > 0 || j > 0) {
+      const b = B[i][j]; if (!b) break;
+      if (b[0] === 'lap') j--; else if (b[0] === 'step') i--; else { i--; j -= b[1]; got[i] = b[2]; cost[i] = b[3]; }
+    }
+    return { got, cost };
+  }
+
+  function judge(step, lap, tol, easy) {
+    const pace = Math.round(lap.timeS / (lap.distM / 1000));
+    const [fast, slow] = step.pace;
+    if (pace < fast - tol) return { pace, status: 'fast', diff: Math.round(pace - fast) };
+    if (!easy && pace > slow + tol) return { pace, status: 'slow', diff: Math.round(pace - slow) };
+    return { pace, status: 'ok', diff: 0 };
+  }
+
+  /**
+   * compare(treino, corrida) →
+   *   { ok: true, level: 'good'|'mixed'|'off'|'info', headline, note, rows: [...] }
+   *   { ok: false, reason }
+   */
+  function compare(w, act) {
+    if (!w || !act || !w.steps || !w.steps.length || w.type === 'strength' || w.type === 'test' || w.type === 'race') return null;
+    const steps = flatten(w.steps), keys = steps.filter((s) => s.role === 'key');
+    const hilly = act.ascent && act.distKm && act.ascent / act.distKm > 12;
+    const extra = hilly ? ` O percurso tinha subidas (${act.ascent} m): conta mais o esforço do que o ritmo.` : '';
+
+    // corridas só fáceis: basta a média
+    if (!keys.length) {
+      const e = steps.find((s) => s.role === 'easy'); if (!e || !e.pace || !act.paceS) return null;
+      const r = judge(e, { timeS: act.timeS, distM: act.distKm * 1000 }, TOL_EASY, true);
+      const row = Object.assign({ label: 'Média', target: e.pace, hr: act.hr }, r);
+      const short = act.distKm < w.distanceKm * 0.85 ? ` Fizeste ${String(Math.round(act.distKm * 10) / 10).replace('.', ',')} de ${String(w.distanceKm).replace('.', ',')} km; não é preciso compensar.` : '';
+      return r.status === 'ok'
+        ? { ok: true, level: 'good', headline: 'Ritmo fácil, como planeado', note: 'É isto que te deixa fresco para os treinos duros.' + short + extra, rows: [row] }
+        : { ok: true, level: 'mixed', headline: `${-r.diff} s/km mais rápido do que o fácil`, note: 'Abranda nos dias fáceis: o ganho é o mesmo e recuperas melhor para os treinos duros.' + short + extra, rows: [row] };
+    }
+
+    const raw = (act.laps || []).filter((l) => l.timeS > 0 && l.distM > 0);
+    if (act.src === 'csv' || act.manual || !raw.length) return { ok: false, reason: 'Só há os totais desta corrida, sem voltas. Para comparar bloco a bloco é preciso o ficheiro do relógio.' };
+    const m = mergeLaps(raw);
+    const { got, cost } = align(steps, m.laps, m.idx ? 1 : 15);
+    const used = steps.map((s, i) => i).filter((i) => got[i] && (steps[i].role === 'key' || steps[i].role === 'rec'));
+    const doneKeys = steps.filter((s, i) => s.role === 'key' && got[i]).length;
+    const mean = used.length ? used.reduce((a, i) => a + cost[i], 0) / used.length : 1;
+    // Sem a indicação do relógio (passo de cada volta) é preciso mais certeza: blocos quase exatos,
+    // recuperações encontradas e voltas que não sejam só o autolap de 1 km ou 1 milha.
+    let unsure = false;
+    if (!m.idx) {
+      const ks = steps.map((s, i) => i).filter((i) => got[i] && steps[i].role === 'key');
+      const recs = steps.map((s, i) => i).filter((i) => steps[i].role === 'rec');
+      const auto = m.laps.slice(0, -1).filter((l) => Math.abs(l.distM - 1000) < 15 || Math.abs(l.distM - 1609) < 20).length;
+      const several = steps.length > 3;
+      unsure = (ks.length && ks.reduce((x, i) => x + cost[i], 0) / ks.length > 0.07)
+        || (recs.length > 0 && recs.filter((i) => got[i]).length < Math.min(doneKeys - 1, recs.length) * 0.7)
+        || (several && m.laps.length > 2 && auto >= (m.laps.length - 1) * 0.9);
+    }
+    if (unsure || doneKeys < Math.max(1, keys.length * 0.4) || mean > (m.idx ? 0.35 : 0.12)) {
+      return { ok: false, reason: 'As voltas desta corrida não correspondem aos blocos do treino. Isso acontece quando não se corre com o treino carregado no relógio.' };
+    }
+
+    const rows = [];
+    steps.forEach((s, i) => {
+      if (s.role !== 'key') return;
+      const l = got[i], label = s.of > 1 ? `${s.label} ${s.n}/${s.of}` : s.label;
+      const base = { label, target: s.pace, group: s.label, distM: l && l.distM, timeS: l && l.timeS, hr: l && l.hr };
+      if (!l) return rows.push(Object.assign(base, { status: 'missing' }));
+      const pace = Math.round(l.timeS / (l.distM / 1000));
+      if (!s.pace) return rows.push(Object.assign(base, { status: 'effort', pace }));
+      if ((s.estS || 0) < SHORT_S) return rows.push(Object.assign(base, { status: 'short', pace }));
+      rows.push(Object.assign(base, judge(s, l, TOL, false)));
+    });
+
+    const J = rows.filter((r) => ['ok', 'fast', 'slow'].includes(r.status));
+    const missing = rows.filter((r) => r.status === 'missing').length;
+    const missTxt = missing ? ` ${missing === 1 ? 'Faltou 1 bloco' : 'Faltaram ' + missing + ' blocos'}; não é preciso compensar.` : '';
+    if (!J.length) {
+      const done = rows.length - missing;
+      return { ok: true, level: missing ? 'mixed' : 'good', headline: `${done} de ${rows.length} blocos feitos`,
+        note: (rows.some((r) => r.status === 'effort') ? 'Este treino guia-se pelo esforço, por isso não se avalia o ritmo.' : 'Blocos demasiado curtos para avaliar o ritmo com o GPS.') + missTxt, rows };
+    }
+    const okN = J.filter((r) => r.status === 'ok').length, fast = J.filter((r) => r.status === 'fast').length, slow = J.length - okN - fast;
+    const all = J.length;
+    const headline = okN === all ? (all === 1 ? 'Bloco no ritmo' : `Todos os ${all} blocos no ritmo`) : `${okN} de ${all} blocos no ritmo`;
+    // perda de ritmo entre o primeiro e o último bloco com o mesmo alvo
+    let fade = 0;
+    const g = J.filter((r) => String(r.target) === String(J[0].target));
+    if (g.length >= 3) fade = g[g.length - 1].pace - g[0].pace;
+    let note;
+    if (okN === all) note = fade >= 5 ? 'Dentro do intervalo, embora tenhas abrandado um pouco no fim.' : 'Muito regular. É exatamente o que se pretende.';
+    else if (fade >= 6 && (slow || g[0].status === 'fast')) note = `Abrandaste ${fade} s/km do primeiro para o último bloco: começa um pouco mais controlado.`;
+    else if (fast > slow) note = 'Correste mais depressa do que o pedido. Fica dentro do intervalo: mais rápido cansa mais e não treina melhor.';
+    else if (slow > fast) note = 'Mais lento do que o alvo. Calor, vento, subidas ou cansaço contam, e um treino só não muda os teus ritmos.';
+    else note = 'O ritmo variou entre blocos: tenta fazê-los todos iguais.';
+    return { ok: true, level: okN === all && !missing ? 'good' : okN >= all / 2 ? 'mixed' : 'off', headline, note: note + missTxt + extra, rows };
+  }
+  return { compare, flatten, align };
 });
 
 </script>
@@ -1895,7 +2092,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const blank = () => ({ plan: null, log: {}, history: [], closed: {}, activities: [], deleted: { log: {}, act: {} }, planAt: 0 });
+  const blank = () => ({ plan: null, log: {}, history: [], closed: {}, activities: [], singles: {}, deleted: { log: {}, act: {} }, planAt: 0 });
   const stamp = (x) => (x && x.at) || 0;
 
   /** Junta o estado do servidor (a) com o local (b). Não altera os originais. */
@@ -1927,6 +2124,10 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       Object.entries(win.log || {}).forEach(([k, v]) => { if (!(out.deleted.log[k] >= stamp(v))) out.log[k] = v; });
       out.closed = Object.assign({}, win.closed);
     }
+
+    // treinos avulsos enviados para o relógio, um por dia: ganha o mais recente
+    out.singles = Object.assign({}, a.singles);
+    Object.entries(b.singles || {}).forEach(([d, x]) => { if (!out.singles[d] || stamp(x) > stamp(out.singles[d])) out.singles[d] = x; });
 
     const acts = new Map();
     (a.activities || []).concat(b.activities || []).forEach((x) => {
@@ -1964,18 +2165,18 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
       if (!snap.act[x.id]) { x.at = x.at || now; changed = true; }
     });
     Object.keys(snap.act).forEach((id) => { if (!acts[id]) { S.deleted.act[id] = now; changed = true; } });
-    if (JSON.stringify(S.closed || {}) !== snap.closed) changed = true;
+    if (JSON.stringify(S.closed || {}) !== snap.closed || JSON.stringify(S.singles || {}) !== snap.singles) changed = true;
     return changed;
   }
   function snapshot(S) {
     const log = {};
     Object.entries(S.log || {}).forEach(([k, v]) => { log[k] = JSON.stringify(Object.assign({}, v, { at: 0 })); });
     const act = {}; (S.activities || []).forEach((x) => { act[x.id] = 1; });
-    return { plan: JSON.stringify(S.plan || null), log, act, closed: JSON.stringify(S.closed || {}) };
+    return { plan: JSON.stringify(S.plan || null), log, act, closed: JSON.stringify(S.closed || {}), singles: JSON.stringify(S.singles || {}) };
   }
   // Só o que vai para o servidor (sem dados locais de interface).
   function payload(S) {
-    return { plan: S.plan, log: S.log, history: S.history, closed: S.closed, activities: S.activities, deleted: S.deleted, planAt: S.planAt || 0 };
+    return { plan: S.plan, log: S.log, history: S.history, closed: S.closed, activities: S.activities, singles: S.singles || {}, deleted: S.deleted, planAt: S.planAt || 0 };
   }
 
   /** Cliente HTTP. cfg = { url, token } */
@@ -2035,8 +2236,10 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
   // ------------------------------------------------------------ estado
   let S = load() || { plan: null, log: {}, history: [], closed: {} };
   S.activities = S.activities || [];
+  S.singles = S.singles || {};
   const Y = window.RunSync;
   const C = window.RunIcu;
+  const K = window.RunCompare;
   S.deleted = S.deleted || { log: {}, act: {} };
   let snap = Y.snapshot(S);
 
@@ -2535,6 +2738,10 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
         description: C.toText(w, r.paces), moving_time: w.durationMin * 60 };
       const res = await Y.request(syncCfg, 'POST', '/intervals/sync', { from: u.date, events: [ev], add: true });
       if (res.status !== 200) throw new Error((res.body && res.body.error) || 'Erro ' + res.status);
+      // guarda o treino para o comparar com a corrida; os de há mais de 4 meses saem
+      S.singles[u.date] = { workout: { type: w.type, title: w.title, steps: w.steps, distanceKm: w.distanceKm, durationMin: w.durationMin }, at: Date.now() };
+      const old = iso(new Date(Date.now() - 120 * 86400000)); Object.keys(S.singles).forEach((d) => { if (d < old) delete S.singles[d]; });
+      save();
       ui.busy = null;
       toast(`"${w.title}" enviado para ${new Date(u.date + 'T00:00:00').toLocaleDateString('pt-PT', { weekday: 'long', day: 'numeric', month: 'long' })}. Sincroniza o relógio com o Garmin Connect.`);
     } catch (e) { ui.busy = null; toast('intervals.icu: ' + (e.message || 'sem ligação.')); }
@@ -2561,7 +2768,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     const la = L.activityId ? actById(L.activityId) : null;
     const doneTxt = L.done ? (la ? `Feito: ${fmtKm(la.distKm)} km em ${E.fmtTime(la.timeS)} (${E.fmtPace(la.paceS)} /km${la.hr ? ', FC ' + la.hr : ''})` : 'Feito')
       + `${L.rpe ? ' · esforço ' + L.rpe + '/10' : ''}${L.timeS ? ' · ' + (w.type === 'race' ? 'prova' : 'teste') + ' ' + E.fmtTime(L.timeS) : ''}` : null;
-    return `${head}${body}
+    return `${head}${la ? compareCard(w, la) : ''}${body}
       <div><b class="s13">Porquê este treino</b><p class="why">${esc(w.why)}</p></div>
       ${w.tip ? `<div><b class="s13">Como fazer</b><p class="why">${esc(w.tip)}</p></div>` : ''}
       ${doneTxt ? `<div class="warn" style="background:#15291F;color:#8FF0C6">${esc(doneTxt)}</div>` : ''}
@@ -2641,7 +2848,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
         <input id="f-import" type="file" accept="application/json,.json" style="display:none">
       </div>
       <button class="btn ghost" data-act="go" data-to="create">Criar um plano novo</button>
-      <div class="rest">Versão 1.9.2</div>`;
+      <div class="rest">Versão 2.0.0</div>`;
   }
 
   function viewSheet() {
@@ -2746,73 +2953,118 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
     toast(importSummary(c, linked));
   }
 
-  // ------------------------------------------------- Garmin (automático)
-  // Vai buscar as corridas novas ao Garmin Connect através do teu servidor (segredo GARMIN_KEY).
+  // ------------------------------------------------- corridas do relógio (automático)
+  // Vai buscar as corridas novas através do teu servidor: ao intervals.icu (segredo INTERVALS_KEY,
+  // o mesmo do envio de treinos) ou, se só houver essa chave, ao Garmin Connect (GARMIN_KEY).
   const GARMIN_KEY_LS = 'app-corrida-garmin';
-  let garminState = readLS(GARMIN_KEY_LS) || { seen: {}, at: 0, configured: null, error: null };
+  let garminState = Object.assign({ seen: {}, at: 0, configured: null, error: null, src: null, hint: null }, readLS(GARMIN_KEY_LS));
+  if (garminState.src !== 'intervals' && garminState.configured === false) garminState.configured = null; // vinha da versão só-Garmin
   function saveGarmin() { try { localStorage.setItem(GARMIN_KEY_LS, JSON.stringify(garminState)); } catch (e) { /* */ } }
   async function garminImport(manual) {
     if (!syncCfg || ui.garminBusy) return;
-    if (!manual && (garminState.configured === false || Date.now() - garminState.at < 15 * 60 * 1000 || !navigator.onLine)) return;
-    ui.garminBusy = true; if (manual) { ui.busy = 'A falar com o Garmin…'; render(); }
+    const age = Date.now() - garminState.at;
+    if (!manual && ((garminState.configured === false && age < 6 * 3600000) || age < 5 * 60 * 1000 || !navigator.onLine)) return;
+    ui.garminBusy = true; if (manual) { ui.busy = 'A procurar corridas novas…'; render(); }
     const base = syncCfg.url.replace(/\/+$/, ''), auth = { Authorization: 'Bearer ' + syncCfg.token };
     const c = { added: 0, dup: 0, bad: 0, other: 0, upgraded: 0 };
     try {
-      const st = await Y.request(syncCfg, 'GET', '/garmin/status');
+      let src = 'intervals', st = await Y.request(syncCfg, 'GET', '/intervals/status');
+      if (!(st.body && st.body.configured)) { src = 'garmin'; st = await Y.request(syncCfg, 'GET', '/garmin/status'); }
       garminState.configured = !!(st.body && st.body.configured);
-      if (!garminState.configured) throw new Error('O servidor ainda não tem a tua chave do Garmin (segredo GARMIN_KEY).');
-      // desde a corrida mais recente (menos 2 dias); sem corridas, as últimas 8 semanas
-      const latest = S.activities.reduce((m, a) => Math.max(m, a.startS), 0);
-      const since = iso(new Date((latest ? latest * 1000 - 2 * 86400000 : Date.now() - 56 * 86400000)));
-      const l = await Y.request(syncCfg, 'GET', '/garmin/activities?since=' + since);
-      if (l.status !== 200) throw new Error(l.body && l.body.error || 'Erro ' + l.status);
-      const list = (l.body || []).filter((g) => g && g.activityId && !garminState.seen[g.activityId]).slice(0, 25);
+      if (!garminState.configured) throw new Error('O servidor ainda não tem a chave do intervals.icu (segredo INTERVALS_KEY).');
+      garminState.src = src;
+      // desde a corrida completa mais recente (menos 2 dias); sem corridas, as últimas 8 semanas
+      const latest = S.activities.reduce((m, a) => (a.src === 'csv' || a.manual ? m : Math.max(m, a.startS)), 0);
+      const since = iso(new Date(Math.max(Date.now() - 56 * 86400000, latest * 1000 - 2 * 86400000)));
+      const l = await Y.request(syncCfg, 'GET', `/${src}/activities?since=` + since);
+      if (l.status === 404 && src === 'intervals') throw new Error('O servidor precisa do worker.js novo para importar corridas.');
+      if (l.status !== 200) throw new Error((l.body && l.body.error) || 'Erro ' + l.status);
+      const runs = src === 'intervals' ? l.body.runs || [] : l.body || [];
+      garminState.hint = src === 'intervals' && !runs.length
+        ? l.body.strava ? 'As corridas vêm do Strava, que não as deixa passar. No intervals.icu, liga "Download activities" no Garmin.'
+          : !latest ? 'O intervals.icu ainda não tem corridas tuas. Em Settings, liga "Download activities" no Garmin.' : null : null;
+      const startOf = (g) => Date.parse(String(g.startTimeGMT || g.startTimeLocal || '').replace(' ', 'T').replace(/Z?$/, g.startTimeGMT ? 'Z' : '')) / 1000;
+      // das mais antigas para as mais recentes: se ficarem algumas por importar, a próxima vez continua daí
+      const list = runs.filter((g) => g && g.activityId && !garminState.seen[g.activityId]).sort((a, b) => startOf(a) - startOf(b)).slice(0, 40);
+      const fresh = [];
       for (const g of list) {
-        const startS = Date.parse(String(g.startTimeGMT || '').replace(' ', 'T') + 'Z') / 1000;
+        const startS = startOf(g);
         const have = S.activities.find((x) => Math.abs(x.startS - startS) <= 120);
         if (have && have.src !== 'csv') { garminState.seen[g.activityId] = 1; c.dup++; continue; }
         let acts = [];
-        try {
-          const r = await fetch(base + '/garmin/file/' + g.activityId, { headers: auth, cache: 'no-store' });
-          if (r.status === 429) break; // a Garmin pediu para esperar: continua na próxima vez
-          if (r.ok) acts = await D.parseFile('garmin.zip', await r.arrayBuffer());
-        } catch (e) { /* usa o resumo */ }
-        if (!acts.length && g.distance && g.duration && isFinite(startS)) { // sem ficheiro: fica o resumo
+        const r = await fetch(base + `/${src}/file/` + g.activityId, { headers: auth, cache: 'no-store' });
+        if (!r.ok && r.status !== 404) break; // falha passageira: tenta outra vez da próxima
+        if (r.ok) { try { acts = await D.parseAuto(await r.arrayBuffer()); } catch (e) { /* usa o resumo */ } }
+        if (!acts.length && g.distance && (g.movingDuration || g.duration) && isFinite(startS)) { // sem ficheiro: fica o resumo
           const km = g.distance / 1000, t = Math.round(g.movingDuration || g.duration);
           acts = [{ id: 'a' + Math.round(startS), startS: Math.round(startS), distKm: Math.round(km * 100) / 100, timeS: t, paceS: Math.round(t / km),
             hr: g.averageHR ? Math.round(g.averageHR) : null, maxHr: g.maxHR || null, ascent: g.elevationGain ? Math.round(g.elevationGain) : null, laps: [], best: km >= 3 ? { [Math.round(km * 1000)]: t } : {}, src: 'csv' }];
         }
         acts.forEach((a) => { a.title = a.title || g.activityName || ''; a.garminId = g.activityId; if (a.src !== 'csv') a.src = 'garmin'; });
-        addActivities(acts, c);
+        addActivities(acts, c); fresh.push(...acts);
         garminState.seen[g.activityId] = 1;
       }
       garminState.at = Date.now(); garminState.error = null;
       S.activities.sort((a, b) => b.startS - a.startS);
       const linked = linkActivities(false);
       save();
-      if (manual || c.added || c.upgraded) toast('Garmin: ' + importSummary(c, linked));
+      if (manual || c.added || c.upgraded) {
+        const one = fresh.length === 1 ? resultOf(fresh[0]) : null; // uma corrida só: mostra logo como correu
+        toast(one && one.r.ok ? `${one.w.title}: ${one.r.headline.toLowerCase()}.` + (linked.note ? ' ' + linked.note : '')
+          : manual && !c.added && !c.upgraded ? garminState.hint || 'Não há corridas novas.' : importSummary(c, linked));
+      }
     } catch (e) {
-      garminState.error = e.message || 'Sem ligação.';
-      if (manual) toast('Garmin: ' + garminState.error);
+      garminState.error = e.message || 'Sem ligação.'; garminState.at = Date.now();
+      if (manual) toast(garminState.error);
     }
     saveGarmin(); ui.garminBusy = false; ui.busy = null; render();
   }
   function garminCard() {
     const when = garminState.at ? Math.round((Date.now() - garminState.at) / 60000) : null;
-    const status = !syncCfg ? 'Primeiro liga a sincronização (em Progresso): é o teu servidor que fala com o Garmin.'
+    const status = !syncCfg ? 'Primeiro liga a sincronização (em Progresso): é o teu servidor que vai buscar as corridas.'
       : garminState.error ? 'Erro: ' + garminState.error
-        : garminState.configured === false ? 'Falta a chave do Garmin no servidor (segredo GARMIN_KEY).'
+        : garminState.hint ? garminState.hint
           : when == null ? 'Importa sozinho as corridas novas ao abrir a app.'
             : 'Última verificação ' + (when < 1 ? 'agora mesmo' : when < 60 ? 'há ' + when + ' min' : 'há ' + Math.round(when / 60) + ' h') + '. Importa sozinho ao abrir a app.';
-    return `<div class="card" style="gap:6px"><b>Garmin Connect (automático)</b>
+    return `<div class="card" style="gap:6px"><b>Corridas do relógio${garminState.src === 'intervals' ? ' (intervals.icu)' : garminState.src === 'garmin' ? ' (Garmin)' : ''}</b>
       <span class="s13 muted" style="line-height:1.45">${esc(status)}</span>
-      ${syncCfg ? '<button class="btn ghost" data-act="garminnow">Importar do Garmin agora</button>' : '<button class="btn ghost" data-act="go" data-to="progress">Ir para Progresso</button>'}</div>`;
+      ${syncCfg ? '<button class="btn ghost" data-act="garminnow">Importar corridas agora</button>' : '<button class="btn ghost" data-act="go" data-to="progress">Ir para Progresso</button>'}</div>`;
+  }
+
+  // ------------------------------------------------- planeado ↔ feito
+  // Treino avulso enviado para o relógio no dia desta corrida. Se nesse dia também houver treino
+  // do plano, a corrida fica com o que tiver a distância mais parecida.
+  function singleOfAct(a) {
+    const x = S.singles[iso(actDate(a))]; if (!x) return null;
+    if (S.plan) {
+      let pw = null; S.plan.weeks.forEach((wk) => wk.days.forEach((d) => { if (d && d.type !== 'strength' && iso(dateOf(wk.week, d.day)) === iso(actDate(a))) pw = d; }));
+      if (pw && Math.abs(pw.distanceKm - a.distKm) < Math.abs(x.workout.distanceKm - a.distKm)) return null;
+    }
+    return x.workout;
+  }
+  function resultOf(a) {
+    const act = actById(a.id) || a, w = (S.plan && workoutOfAct(act.id)) || singleOfAct(act);
+    const r = w && K.compare(w, act); return r ? { w, r } : null;
+  }
+  function compareCard(w, a) {
+    const r = K.compare(w, a); if (!r) return '';
+    if (!r.ok) return `<div class="card" style="gap:4px"><b class="s13">Planeado e feito</b><span class="s13 muted" style="line-height:1.45">${esc(r.reason)}</span></div>`;
+    const col = { good: 'var(--ok)', mixed: '#FFD98A', off: '#FF8A65' }[r.level];
+    const st = { ok: ['No ritmo', 'var(--ok)'], effort: ['Por esforço', 'var(--mu)'], short: ['Curto', 'var(--mu)'], missing: ['Não feito', 'var(--mu)'] };
+    const rows = r.rows.slice(0, 20).map((x) => {
+      const [txt, c] = st[x.status] || [`${Math.abs(x.diff)} s ${x.status === 'fast' ? 'mais rápido' : 'mais lento'}`, x.status === 'fast' ? '#FFD98A' : '#FF8A65'];
+      return `<div class="between s13" style="gap:10px;padding:6px 0;border-top:1px solid var(--line)"><span style="min-width:0"><b>${esc(x.label)}</b>${x.target ? `<br><span class="small muted">alvo ${esc(paceTxt(x.target).replace(' /km', ''))}</span>` : ''}</span>
+        <span style="text-align:right;white-space:nowrap"><b>${x.pace ? E.fmtPace(x.pace) + ' <span class="muted" style="font-weight:400">/km</span>' : '—'}</b><br><span class="small" style="color:${c}">${txt}${x.hr ? ` <span class="muted">· FC ${x.hr}</span>` : ''}</span></span></div>`;
+    }).join('');
+    return `<div class="card" style="gap:6px"><b class="s13">Planeado e feito</b>
+      <span style="font-size:18px;font-weight:700;color:${col}">${esc(r.headline)}</span>
+      <span class="s13 muted" style="line-height:1.45">${esc(r.note)}</span><div>${rows}</div>${r.rows.length > 20 ? `<span class="small muted">e mais ${r.rows.length - 20} blocos</span>` : ''}</div>`;
   }
 
   // Associa as corridas aos treinos do plano; testes/provas recalculam os ritmos.
   function linkActivities(silent) {
     if (!S.plan || !S.activities.length) return { n: 0 };
-    const { matches } = D.matchActivities(S.plan, S.activities, S.log);
+    const { matches } = D.matchActivities(S.plan, S.activities.filter((a) => !singleOfAct(a)), S.log);
     let note = '';
     matches.forEach((m) => {
       const w = findWorkout(m.workoutId); if (!w) return;
@@ -2872,8 +3124,10 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
         <div><div class="big" style="font-size:26px">${a.paceS ? E.fmtPace(a.paceS) : '—'}</div><div class="small muted">ritmo /km</div></div></div>
       ${a.hr || a.ascent ? `<div class="s13 muted">${a.hr ? 'FC média ' + a.hr + (a.maxHr ? ' · máx. ' + a.maxHr : '') : ''}${a.ascent ? ' · subida ' + a.ascent + ' m' : ''}</div>` : ''}
       ${a.title ? `<div class="s13" style="font-weight:600">${esc(a.title)}</div>` : ''}
-      ${a.src === 'csv' ? '<div class="small muted" style="line-height:1.4">Importada da lista CSV (só os totais). Para teres voltas e melhores esforços, importa também o "Exportar original" desta corrida: a app completa-a sozinha.</div>' : ''}
+      ${a.src === 'csv' ? '<div class="small muted" style="line-height:1.4">Só há os totais desta corrida. Para teres voltas e melhores esforços, importa o ficheiro original do relógio (.fit): a app completa-a sozinha.</div>' : ''}
       ${w ? `<button class="day" data-act="open" data-v="${w.id}"><span class="badge" style="background:${TYPE[w.type][1]}">${TYPE[w.type][0]}</span><span class="dmain"><b>${esc(w.title)}</b><span>Treino do plano · ${esc(subtitle(w))}</span></span>${ic.chev}</button>` : ''}
+      ${!w && singleOfAct(a) ? `<div class="s13" style="font-weight:600">Treino avulso: ${esc(singleOfAct(a).title)}</div>` : ''}
+      ${w || singleOfAct(a) ? compareCard(w || singleOfAct(a), a) : ''}
       ${best.length ? `<div><b class="s13">Melhores esforços</b>${best.map(([d, t]) => `<div class="between s13"><span class="muted">${lbl[d]}</span><span><b>${E.fmtTime(t)}</b> <span class="muted">· ${E.fmtPace(t / (d / 1000))} /km</span></span></div>`).join('')}</div>` : ''}
       ${a.laps && a.laps.length > 1 ? `<div><b class="s13">Voltas</b>${a.laps.slice(0, 40).map((l, i) => `<div class="between s13"><span class="muted">${i + 1}. ${l.distM >= 1000 ? fmtKm(l.distM / 1000) + ' km' : l.distM + ' m'}</span><span><b>${E.fmtPace(l.timeS / (l.distM / 1000))}</b> <span class="muted">/km · ${E.fmtTime(l.timeS)}${l.hr ? ' · ' + l.hr : ''}</span></span></div>`).join('')}</div>` : ''}
       <button class="btn ghost" data-act="delact">Apagar corrida</button>
@@ -3103,7 +3357,7 @@ p.why{margin:0;font-size:13px;line-height:1.5;color:var(--mu2)}
         break;
       }
       case 'start':
-        S = { plan: ui.pending, log: {}, history: [], closed: {}, activities: S.activities || [] }; ui.pending = null;
+        S = { plan: ui.pending, log: {}, history: [], closed: {}, activities: S.activities || [], singles: S.singles || {} }; ui.pending = null;
         linkActivities(true); ui.draft.startFrom = null; ui.week = null; ui.screen = 'home'; ui.scrollChips = true; save(); render(); window.scrollTo(0, 0); break;
       case 'week': ui.week = +v; render(); break;
       case 'open': ui.wid = v; ui.screen = 'workout'; render(); window.scrollTo(0, 0); break;
